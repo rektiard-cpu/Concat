@@ -549,7 +549,18 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
 
     fun split() {
         val clip = selectedClip() ?: return
-        change("Split") { apply(Commands.splitClips(listOf(clip.id), _ui.value.position)) }
+        val beforeIds = _ui.value.view?.clips?.map { it.id }?.toSet().orEmpty()
+        val sourceRole = _ui.value.clipRoles[clip.id]
+        change("Split") {
+            val after = apply(Commands.splitClips(listOf(clip.id), _ui.value.position))
+            if (sourceRole != null) {
+                val createdIds = after.clips.filter { it.id !in beforeIds }.map { it.id }
+                if (createdIds.isNotEmpty()) {
+                    setClipRoles(createdIds.associateWith { sourceRole })
+                }
+            }
+            after
+        }
     }
 
     fun delete() {
@@ -562,9 +573,12 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     fun duplicate() {
         val clip = selectedClip() ?: return
         if (clip.kind == ClipKind.Text) {
+            val sourceRole = _ui.value.clipRoles[clip.id]
             change("Duplicate") {
-                val baseText = clip.text?.optString("content")?.ifBlank { clip.name } ?: clip.name
-                val clonedStyle = JSONObject(clip.text?.toString() ?: "{}").put("content", baseText)
+                val baseStyle = clip.text
+                    ?: _ui.value.view?.tracks?.firstOrNull { it.id == clip.trackId }?.captions?.optJSONObject("style")
+                val baseText = baseStyle?.optString("content")?.ifBlank { clip.name } ?: clip.name
+                val clonedStyle = JSONObject(baseStyle?.toString() ?: "{}").put("content", baseText)
                 val afterAdd = applyTextSafe(Commands.addTextClip(clip.start, clonedStyle, duration = clip.duration, trackId = null))
                 val newId = afterAdd.createdId
                 val finalView = if (newId != null && (clip.scale != 1.0 || clip.offsetX != 0.0 || clip.offsetY != 0.0 || clip.rotation != 0.0)) {
@@ -573,7 +587,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                     afterAdd
                 }
                 if (newId != null) {
-                    setClipRoles(mapOf(newId to ROLE_DUPLICATE))
+                    if (sourceRole != null) {
+                        setClipRoles(mapOf(newId to sourceRole))
+                    }
                     _ui.update { it.copy(selected = newId) }
                 }
                 finalView
@@ -1062,20 +1078,21 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
 
             val finalView = if (importedClips.isNotEmpty()) {
                 setClipRoles(importedClips.associate { it.id to ROLE_IMPORTED })
-                val moveBottomCmds = importedClips.map { clip ->
+                val positionCmds = importedClips.mapIndexed { index, clip ->
+                    val cue = cues.getOrNull(index)
                     Commands.setClipTransform(
                         clipId = clip.id,
                         scale = clip.scale,
-                        offsetX = SubtitleCodec.DEFAULT_SUBTITLE_OFFSET_X,
-                        offsetY = SubtitleCodec.DEFAULT_SUBTITLE_OFFSET_Y,
+                        offsetX = cue?.offsetX ?: SubtitleCodec.DEFAULT_SUBTITLE_OFFSET_X,
+                        offsetY = cue?.offsetY ?: SubtitleCodec.DEFAULT_SUBTITLE_OFFSET_Y,
                         rotation = clip.rotation,
                     )
                 }
-                apply(Commands.batch(moveBottomCmds))
+                apply(Commands.batch(positionCmds))
             } else {
                 afterCreate
             }
-            say("Berhasil impor ${cues.size} baris subtitle di posisi bawah.")
+            say("Berhasil impor ${cues.size} baris subtitle.")
             finalView
         }
     }
