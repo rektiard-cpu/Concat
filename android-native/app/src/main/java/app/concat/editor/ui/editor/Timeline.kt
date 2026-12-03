@@ -98,7 +98,9 @@ private data class DragPreview(
     val clipId: String,
     val start: Double,
     val duration: Double,
-    val row: Int,
+    val rowY: Float,
+    val rowHeight: Float,
+    val group: FeatureGroup,
     val snappedAt: Double?,
 )
 
@@ -230,6 +232,7 @@ fun Timeline(
     var fling by remember { mutableStateOf<Job?>(null) }
     var scrollY by remember { mutableStateOf<Float?>(null) }
     var expandedGroup by remember { mutableStateOf<FeatureGroup?>(null) }
+    var customSubLanes by remember { mutableStateOf>(emptyMap()) }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     val measurer = rememberTextMeasurer()
@@ -318,7 +321,7 @@ fun Timeline(
                         val mainTrackId = view.tracks.getOrNull(mainTrackIndex(view))?.id
                         val scale = scaleNow()
                         val playhead = currentPosition
-                        val layout = layoutFeatureLanes(view, mainTrackId, expandedGroup, size.height.toFloat(), scrollY, this)
+                        val layout = layoutFeatureLanes(view, mainTrackId, expandedGroup, customSubLanes, size.height.toFloat(), scrollY, this)
                         val centre = size.width / 2f
                         fun timeAt(x: Float) = playhead + (x - centre) / scale
                         fun xOf(t: Double) = centre + ((t - playhead) * scale).toFloat()
@@ -326,7 +329,6 @@ fun Timeline(
                         val downRow = layout.rows.getOrNull(downRowIndex)
                         val downTime = timeAt(down.position.x)
 
-                        // Deteksi klip pada baris atau sub-baris yang diketuk
                         val matchingClips = if (downRow != null && down.position.y >= downRow.top && down.position.y <= downRow.bottom) {
                             view.clips.filter { clip ->
                                 val sameGroup = featureGroupOf(clip, mainTrackId) == downRow.group
@@ -361,7 +363,10 @@ fun Timeline(
                         }
                         if (chosen != null && edge != null) {
                             down.consume()
-                            val row = layout.rowIndexForClip(chosen, mainTrackId)
+                            val row = layout.rowForClip(chosen, mainTrackId)
+                            val rowTop = row?.top ?: 0f
+                            val rowH = row?.height ?: Dimens.overlayLane.toPx()
+                            val grp = featureGroupOf(chosen, mainTrackId)
                             val (low, high) = trimRange(view, chosen, edge)
                             var delta = 0.0
                             var lastSnap: Double? = null
@@ -382,9 +387,9 @@ fun Timeline(
                                 lastSnap = snapped?.first
                                 delta = snapped?.let { (point, _) -> (point - if (edge == "start") chosen.start else chosen.end).coerceIn(low, high) } ?: raw
                                 drag = if (edge == "start") {
-                                    DragPreview(chosen.id, chosen.start + delta, chosen.duration - delta, row, snapped?.first)
+                                    DragPreview(chosen.id, chosen.start + delta, chosen.duration - delta, rowTop, rowH, grp, snapped?.first)
                                 } else {
-                                    DragPreview(chosen.id, chosen.start, chosen.duration + delta, row, snapped?.first)
+                                    DragPreview(chosen.id, chosen.start, chosen.duration + delta, rowTop, rowH, grp, snapped?.first)
                                 }
                             }
                             drag = null
@@ -438,28 +443,63 @@ fun Timeline(
                         if (outcome == Outcome.LongPress && hit != null) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             choose(hit.id)
+                            val hitGroup = featureGroupOf(hit, mainTrackId)
+                            if (hitGroup != FeatureGroup.Main) {
+                                expandedGroup = hitGroup
+                            }
+                            val activeLayout = layoutFeatureLanes(view, mainTrackId, expandedGroup, customSubLanes, size.height.toFloat(), scrollY, this)
+                            val initialRow = activeLayout.rowForClip(hit, mainTrackId)
+                            val rowH = initialRow?.height ?: Dimens.overlayLane.toPx()
+                            val subStep = rowH + SUB_LANE_GAP.toPx()
+                            val initialSub = activeLayout.clipSubLane[hit.id] ?: 0
+                            val baseRowTop = initialRow?.top ?: down.position.y - rowH / 2f
+
                             val grab = downTime - hit.start
                             var start = hit.start
-                            val row = layout.rowIndexForClip(hit, mainTrackId)
+                            var targetSubLane = initialSub
+                            var lastSubLane = initialSub
                             var lastSnap: Double? = null
-                            drag = DragPreview(hit.id, start, hit.duration, row, null)
+                            drag = DragPreview(hit.id, start, hit.duration, baseRowTop, rowH, hitGroup, null)
+
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) break
                                 change.consume()
+
                                 val wanted = max(0.0, timeAt(change.position.x) - grab)
                                 val snapped = snap(listOf(wanted, wanted + hit.duration), hit.id, scale, playhead)
-                                if (snapped != null && snapped.first != lastSnap) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (snapped != null && snapped.first != lastSnap) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
                                 lastSnap = snapped?.first
                                 start = when {
                                     snapped == null -> wanted
                                     snapped.second == 0 -> snapped.first
                                     else -> snapped.first - hit.duration
                                 }.coerceAtLeast(0.0)
-                                drag = DragPreview(hit.id, start, hit.duration, row, snapped?.first)
+
+                                if (hitGroup != FeatureGroup.Main) {
+                                    val deltaY = change.position.y - down.position.y
+                                    val deltaSub = (deltaY / subStep).roundToInt()
+                                    val minSub = if (hitGroup == FeatureGroup.Audio && view.clips.any { it.trackId == mainTrackId }) 1 else 0
+                                    targetSubLane = (initialSub + deltaSub).coerceAtLeast(minSub)
+                                    if (targetSubLane != lastSubLane) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        lastSubLane = targetSubLane
+                                    }
+                                }
+
+                                val previewY = baseRowTop + (targetSubLane - initialSub) * subStep
+                                drag = DragPreview(hit.id, start, hit.duration, previewY, rowH, hitGroup, snapped?.first)
                             }
                             drag = null
+
+                            if (hitGroup != FeatureGroup.Main && targetSubLane != initialSub) {
+                                val updated = customSubLanes.toMutableMap()
+                                updated[hit.id] = targetSubLane
+                                customSubLanes = updated
+                            }
                             if (abs(start - hit.start) > 1e-4) {
                                 move(hit.id, start, LaneTarget.Existing(hit.trackId))
                             }
@@ -521,7 +561,7 @@ fun Timeline(
         val scale = if (pxPerSecond <= 0f) 64.dp.toPx() else pxPerSecond
         val centre = size.width / 2f
         val mainTrackId = view.tracks.getOrNull(mainTrackIndex(view))?.id
-        val layout = layoutFeatureLanes(view, mainTrackId, expandedGroup, size.height, scrollY, this)
+        val layout = layoutFeatureLanes(view, mainTrackId, expandedGroup, customSubLanes, size.height, scrollY, this)
         fun x(seconds: Double) = centre + ((seconds - position) * scale).toFloat()
         val leftVisibleTime = position - (centre + 40.dp.toPx()) / scale
         val rightVisibleTime = position + (centre + 40.dp.toPx()) / scale
@@ -532,7 +572,6 @@ fun Timeline(
         val moving = drag
 
         clipRect(top = RULER.toPx()) {
-            // 1. Gambar wadah grup fitur (menyatu untuk semua sub-baris saat grup sedang expanded)
             val groupedRows = layout.rows.groupBy { it.group }
             val badgeRightByGroup = HashMap<FeatureGroup, Float>(groupedRows.size)
 
@@ -563,7 +602,6 @@ fun Timeline(
                 }
             }
 
-            // 2. Gambar klip tiap baris / sub-baris fitur
             for (row in layout.rows) {
                 val safeLeftForLabel = badgeRightByGroup[row.group] ?: 0f
 
@@ -615,7 +653,6 @@ fun Timeline(
 
             if (main != null) drawMainExtras(textCache, reusablePath, glyphs, media, view, main, selected, cover, ::x)
 
-            // 3. Gambar label/ikon fitur di bilah paling kiri tiap grup
             for ((group, rowsInGroup) in groupedRows) {
                 val firstRow = rowsInGroup.first()
                 if (!firstRow.main) {
@@ -624,7 +661,6 @@ fun Timeline(
                 }
             }
 
-            // 4. Gambar garis vertikal penanda irama (Beat Markers)
             for (m in markers) {
                 if (m < leftVisibleTime || m > rightVisibleTime) continue
                 val mx = x(m)
@@ -646,20 +682,27 @@ fun Timeline(
 
             if (moving != null) {
                 val clip = view.clip(moving.clipId)
-                if (clip != null && moving.row in layout.rows.indices) {
-                    val row = layout.rows[moving.row]
+                if (clip != null) {
+                    val previewRow = FeatureLaneRow(
+                        group = moving.group,
+                        trackId = clip.trackId,
+                        subLane = 0,
+                        subLaneCount = 1,
+                        expanded = true,
+                        top = moving.rowY,
+                        height = moving.rowHeight,
+                    )
                     val left = x(moving.start)
                     val right = x(moving.start + moving.duration)
-                    val safeLeftForLabel = badgeRightByGroup[row.group] ?: 0f
-                    drawClip(textCache, reusablePath, glyphs, media, projectPath, view, clip, clipRoles[clip.id], left, right, row, alpha = 0.92f, minSafeLabelLeft = safeLeftForLabel)
-                    drawSelection(textCache, reusablePath, clip.copy(start = moving.start, duration = moving.duration), left, right, row, 1f)
+                    val safeLeftForLabel = badgeRightByGroup[moving.group] ?: 0f
+                    drawClip(textCache, reusablePath, glyphs, media, projectPath, view, clip, clipRoles[clip.id], left, right, previewRow, alpha = 0.92f, minSafeLabelLeft = safeLeftForLabel)
+                    drawSelection(textCache, reusablePath, clip.copy(start = moving.start, duration = moving.duration), left, right, previewRow, 1f)
                 }
                 moving.snappedAt?.let { at ->
                     drawLine(ConcatColors.accent, Offset(x(at), RULER.toPx()), Offset(x(at), size.height), strokeWidth = 1.5.dp.toPx())
                 }
             }
 
-            // 5. Indikator scrollbar vertikal di sisi kanan saat daftar track bisa digeser atas-bawah
             val viewportH = (size.height - RULER.toPx() - 12.dp.toPx()).coerceAtLeast(1f)
             val overflow = max(0f, layout.contentHeight - viewportH)
             if (overflow > 1f) {
@@ -696,33 +739,49 @@ private val SUB_LANE_GAP = 4.dp
 
 private enum class Outcome { Tap, Pan, LongPress }
 
-private fun packSubLanes(clips: List<Clip>, startLane: Int = 0): SubLanePack {
+private fun packSubLanes(
+    clips: List<Clip>,
+    customSubLanes: Map<String, Int>,
+    startLane: Int = 0,
+): SubLanePack {
     if (clips.isEmpty()) return SubLanePack(emptyMap(), max(1, startLane))
-    val sorted = clips.sortedWith(compareBy<Clip> { it.start }.thenBy { it.id })
-    val laneEnds = ArrayList<Double>()
-    val result = HashMap<String, Int>(sorted.size)
-    for (clip in sorted) {
-        var assigned = -1
-        for (i in laneEnds.indices) {
-            if (laneEnds[i] <= clip.start + 1e-3) {
-                assigned = i
-                laneEnds[i] = max(laneEnds[i], clip.end)
-                break
-            }
-        }
-        if (assigned < 0) {
-            assigned = laneEnds.size
-            laneEnds.add(clip.end)
-        }
-        result[clip.id] = startLane + assigned
+    val result = HashMap<String, Int>(clips.size)
+    val intervalsByLane = HashMap<Int, MutableList<Pair<Double, Double>>>()
+    var maxUsedRelativeLane = 0
+
+    // 1. Tempatkan klip yang sudah dipindahkan barisnya oleh user terlebih dahulu
+    val pinned = clips.filter { it.id in customSubLanes }.sortedBy { it.start }
+    for (clip in pinned) {
+        val relLane = (customSubLanes.getValue(clip.id) - startLane).coerceAtLeast(0)
+        result[clip.id] = startLane + relLane
+        intervalsByLane.getOrPut(relLane) { mutableListOf() }.add(clip.start to clip.end)
+        if (relLane > maxUsedRelativeLane) maxUsedRelativeLane = relLane
     }
-    return SubLanePack(result, startLane + laneEnds.size)
+
+    // 2. Sisanya dipadatkan otomatis ke baris yang tidak bertabrakan waktunya
+    val unpinned = clips.filter { it.id !in customSubLanes }
+        .sortedWith(compareBy<Clip> { it.start }.thenBy { it.id })
+    for (clip in unpinned) {
+        var relLane = 0
+        while (true) {
+            val occupied = intervalsByLane[relLane].orEmpty()
+            val overlaps = occupied.any { (s, e) -> clip.start < e - 1e-3 && clip.end > s + 1e-3 }
+            if (!overlaps) break
+            relLane++
+        }
+        result[clip.id] = startLane + relLane
+        intervalsByLane.getOrPut(relLane) { mutableListOf() }.add(clip.start to clip.end)
+        if (relLane > maxUsedRelativeLane) maxUsedRelativeLane = relLane
+    }
+
+    return SubLanePack(result, startLane + maxUsedRelativeLane + 1)
 }
 
 private fun layoutFeatureLanes(
     view: ProjectView,
     mainTrackId: String?,
     expandedGroup: FeatureGroup?,
+    customSubLanes: Map<String, Int>,
     height: Float,
     scrollY: Float?,
     density: Density,
@@ -759,7 +818,7 @@ private fun layoutFeatureLanes(
 
         val subLaneCount = if (isExpanded) {
             val startLane = if (group == FeatureGroup.Audio && hasMainMedia) 1 else 0
-            val packed = packSubLanes(groupClips, startLane)
+            val packed = packSubLanes(groupClips, customSubLanes, startLane)
             clipSubLane.putAll(packed.assignments)
             packed.laneCount.coerceAtLeast(1)
         } else {
@@ -863,6 +922,16 @@ private val CUT_BUTTON = 22.dp
 private val PLUS = 40.dp
 
 private fun trimRange(view: ProjectView, clip: Clip, edge: String): Pair<Double, Double> {
+    // Klip teks, stiker, dan layer dapat tumpang-tindih di sub-lane sehingga tidak dibatasi klip tetangga.
+    val freeOverlay = clip.kind == ClipKind.Text || clip.kind == ClipKind.Shape || clip.kind == ClipKind.Layer
+    if (freeOverlay) {
+        return if (edge == "start") {
+            -clip.start to (clip.duration - MIN_LENGTH)
+        } else {
+            -(clip.duration - MIN_LENGTH) to Double.MAX_VALUE
+        }
+    }
+
     val lane = view.clips.filter { it.trackId == clip.trackId && it.id != clip.id }
     val footage = clip.kind == ClipKind.Video || clip.kind == ClipKind.Audio
     val mediaLength = view.mediaOf(clip)?.duration
