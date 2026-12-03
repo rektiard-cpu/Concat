@@ -198,9 +198,9 @@ private enum class TextTab { Text, Font, Fill, Outline, Box }
 private enum class ColorTarget { Fill, Outline, Box }
 
 /**
- * Panel editor teks real-time: mendukung gaya huruf, impor custom font (.ttf/.otf),
- * color palette spektrum penuh + save swatches, outline/stroke, drop shadow,
- * background plate, dan Eyedropper langsung dari frame video.
+ * Panel editor teks real-time: mendukung gaya huruf, perataan (kiri/tengah/kanan),
+ * impor custom font (.ttf/.otf), color palette spektrum penuh + save swatches,
+ * outline/stroke, drop shadow, background plate, dan Eyedropper dari frame video.
  */
 @Composable
 fun TextPanel(
@@ -229,6 +229,9 @@ fun TextPanel(
     var colour by remember(existing?.id) { mutableStateOf(style?.optString("color", "#ffffff") ?: "#ffffff") }
     var weight by remember(existing?.id) { mutableStateOf(style?.optDouble("fontWeight", 700.0) ?: 700.0) }
     var italic by remember(existing?.id) { mutableStateOf(style?.optBoolean("italic", false) ?: false) }
+    var align by remember(existing?.id) {
+        mutableStateOf(style?.optString("align", "center")?.lowercase(Locale.ROOT)?.ifBlank { "center" } ?: "center")
+    }
 
     var strokeColour by remember(existing?.id) { mutableStateOf(style?.optString("strokeColor", "#000000") ?: "#000000") }
     var strokeWidth by remember(existing?.id) { mutableFloatStateOf((style?.optDouble("strokeWidth", 0.0) ?: 0.0).toFloat()) }
@@ -253,7 +256,7 @@ fun TextPanel(
         clearPlate = plateColour == null,
         fontFamily = fontFamily,
         fontPath = fontPath,
-    )
+    ).put("align", align)
 
     fun pushLive() {
         if (existing != null && content.isNotBlank()) {
@@ -328,49 +331,75 @@ fun TextPanel(
                     },
                 )
                 Row(
-                    modifier = Modifier.alpha(if (isDefaultFont) 1f else 0.38f),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier.alpha(if (isDefaultFont) 1f else 0.38f),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        ChoiceChip(
+                            "Regular",
+                            selected = isDefaultFont && weight < 600 && !italic,
+                            onClick = {
+                                if (isDefaultFont) {
+                                    weight = 400.0
+                                    italic = false
+                                    pushLive()
+                                }
+                            },
+                        )
+                        ChoiceChip(
+                            "Bold",
+                            selected = isDefaultFont && weight >= 600 && weight < 800,
+                            onClick = {
+                                if (isDefaultFont) {
+                                    weight = 700.0
+                                    pushLive()
+                                }
+                            },
+                        )
+                        ChoiceChip(
+                            "Black",
+                            selected = isDefaultFont && weight >= 800,
+                            onClick = {
+                                if (isDefaultFont) {
+                                    weight = 900.0
+                                    pushLive()
+                                }
+                            },
+                        )
+                        ChoiceChip(
+                            "Italic",
+                            selected = isDefaultFont && italic,
+                            onClick = {
+                                if (isDefaultFont) {
+                                    italic = !italic
+                                    pushLive()
+                                }
+                            },
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 ) {
                     ChoiceChip(
-                        "Regular",
-                        selected = isDefaultFont && weight < 600 && !italic,
-                        onClick = {
-                            if (isDefaultFont) {
-                                weight = 400.0
-                                italic = false
-                                pushLive()
-                            }
-                        },
+                        "Rata Kiri",
+                        selected = align == "left",
+                        onClick = { align = "left"; pushLive() },
                     )
                     ChoiceChip(
-                        "Bold",
-                        selected = isDefaultFont && weight >= 600 && weight < 800,
-                        onClick = {
-                            if (isDefaultFont) {
-                                weight = 700.0
-                                pushLive()
-                            }
-                        },
+                        "Tengah",
+                        selected = align == "center",
+                        onClick = { align = "center"; pushLive() },
                     )
                     ChoiceChip(
-                        "Black",
-                        selected = isDefaultFont && weight >= 800,
-                        onClick = {
-                            if (isDefaultFont) {
-                                weight = 900.0
-                                pushLive()
-                            }
-                        },
-                    )
-                    ChoiceChip(
-                        "Italic",
-                        selected = isDefaultFont && italic,
-                        onClick = {
-                            if (isDefaultFont) {
-                                italic = !italic
-                                pushLive()
-                            }
-                        },
+                        "Rata Kanan",
+                        selected = align == "right",
+                        onClick = { align = "right"; pushLive() },
                     )
                 }
                 ValueSlider(
