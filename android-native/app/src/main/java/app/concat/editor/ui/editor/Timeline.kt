@@ -232,7 +232,7 @@ fun Timeline(
     var fling by remember { mutableStateOf<Job?>(null) }
     var scrollY by remember { mutableStateOf<Float?>(null) }
     var expandedGroup by remember { mutableStateOf<FeatureGroup?>(null) }
-    var customSubLanes by remember { mutableStateOf>(emptyMap()) }
+    var customSubLanes by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     val measurer = rememberTextMeasurer()
