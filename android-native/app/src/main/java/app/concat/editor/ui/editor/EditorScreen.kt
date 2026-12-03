@@ -307,11 +307,12 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         )
 
         @Composable
-        fun RenderPreview(modifier: Modifier) {
+        fun RenderPreview(modifier: Modifier, fullBleed: Boolean = false) {
             BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
                 if (view != null) {
                     val aspect = if (view.height > 0) view.width.toFloat() / view.height else 9f / 16f
-                    val roomW = (maxWidth - 16.dp).coerceAtLeast(48.dp)
+                    val horizontalPad = if (fullBleed) 0.dp else 16.dp
+                    val roomW = (maxWidth - horizontalPad).coerceAtLeast(48.dp)
                     val roomH = maxHeight.coerceAtLeast(48.dp)
                     val (w, h) = if (roomW / roomH > aspect) Pair(roomH * aspect, roomH) else Pair(roomW, roomW / aspect)
                     Box(Modifier.size(w, h).background(Color.Black)) {
@@ -381,7 +382,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                 hasMarker = hasMarkerAtPlayhead,
                 markerCount = ui.markers.size,
                 fullscreen = fullscreen,
-                compact = isLandscape,
+                compact = isLandscape && !fullscreen,
                 onPlay = model::togglePlay,
                 onPrevFrame = {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -532,16 +533,30 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         }
 
         Column(Modifier.fillMaxSize()) {
-            TopBar(
-                name = view?.name ?: "",
-                resolution = view?.let { resolutionLabel(it) } ?: "",
-                canExport = view != null && view.clips.isNotEmpty(),
-                onClose = { model.close(onClosed) },
-                onRename = { renaming = true },
-                onExport = { exporting = true },
-            )
+            if (!fullscreen) {
+                TopBar(
+                    name = view?.name ?: "",
+                    resolution = view?.let { resolutionLabel(it) } ?: "",
+                    canExport = view != null && view.clips.isNotEmpty(),
+                    onClose = { model.close(onClosed) },
+                    onRename = { renaming = true },
+                    onExport = { exporting = true },
+                )
+            }
 
-            if (isLandscape && !fullscreen) {
+            if (isLandscape && fullscreen) {
+                Box(Modifier.fillMaxSize().background(Color.Black)) {
+                    RenderPreview(Modifier.fillMaxSize(), fullBleed = true)
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.55f)),
+                    ) {
+                        RenderTransport()
+                    }
+                }
+            } else if (isLandscape) {
                 Row(Modifier.fillMaxSize()) {
                     Column(Modifier.weight(0.44f).fillMaxHeight()) {
                         RenderPreview(Modifier.fillMaxWidth().weight(1f).padding(vertical = 4.dp))
@@ -555,15 +570,18 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                         }
                     }
                 }
+            } else if (fullscreen) {
+                Column(Modifier.fillMaxSize().background(Color.Black)) {
+                    RenderPreview(Modifier.fillMaxWidth().weight(1f), fullBleed = true)
+                    RenderTransport()
+                }
             } else {
-                val previewHeight: Dp = if (fullscreen) total - Dimens.topBar - Dimens.transport else total * Dimens.PREVIEW_SHARE
+                val previewHeight: Dp = total * Dimens.PREVIEW_SHARE
                 RenderPreview(Modifier.fillMaxWidth().height(previewHeight).padding(vertical = 6.dp))
                 RenderTransport()
-                if (!fullscreen) {
-                    RenderTimelineAndPanels(Modifier.fillMaxWidth().weight(1f))
-                    if (!imeVisible) {
-                        Toolbar(tools, key = "${selected?.kind}-${selected != null}-$menu")
-                    }
+                RenderTimelineAndPanels(Modifier.fillMaxWidth().weight(1f))
+                if (!imeVisible) {
+                    Toolbar(tools, key = "${selected?.kind}-${selected != null}-$menu")
                 }
             }
         }
