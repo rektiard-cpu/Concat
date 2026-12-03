@@ -16,13 +16,15 @@ data class SubtitleCue(
     val end: Double,
     val text: String,
     val style: JSONObject,
+    val offsetX: Double = 0.0,
+    val offsetY: Double = 0.0,
 ) {
     val duration: Double get() = max(0.05, end - start)
 }
 
 object SubtitleCodec {
 
-    /** Posisi vertikal default subtitle di tengah bawah layar (0.5 + 0.36 = 0.86 tinggi frame). */
+    /** Posisi vertikal default subtitle SRT di tengah bawah layar (0.5 + 0.36 = 0.86 tinggi frame). */
     const val DEFAULT_SUBTITLE_OFFSET_X = 0.0
     const val DEFAULT_SUBTITLE_OFFSET_Y = 0.36
 
@@ -40,6 +42,9 @@ object SubtitleCodec {
         val outline: Double = 2.0,
         val shadow: Double = 1.0,
         val alignment: Int = 2,
+        val marginL: Double = 20.0,
+        val marginR: Double = 20.0,
+        val marginV: Double = 24.0,
     )
 
     fun parse(raw: String, filename: String, frameHeight: Int): List<SubtitleCue> {
@@ -88,7 +93,14 @@ object SubtitleCodec {
                 strokeWidth = 0.004,
                 shadow = true,
             )
-            cues += SubtitleCue(start, end, cleanBody, style)
+            cues += SubtitleCue(
+                start = start,
+                end = end,
+                text = cleanBody,
+                style = style,
+                offsetX = DEFAULT_SUBTITLE_OFFSET_X,
+                offsetY = DEFAULT_SUBTITLE_OFFSET_Y,
+            )
         }
         return cues
     }
@@ -97,6 +109,8 @@ object SubtitleCodec {
 
     private fun parseAss(text: String, frameHeight: Int): List<SubtitleCue> {
         var playResY = frameHeight.coerceAtLeast(360).toDouble()
+        var playResX = (playResY * 16.0 / 9.0)
+        var hasExplicitResX = false
         val styles = mutableMapOf("Default" to AssStyle())
         var section = ""
         var styleFormat = listOf<String>()
@@ -112,8 +126,16 @@ object SubtitleCodec {
             }
             when (section) {
                 "[script info]" -> {
-                    if (line.startsWith("PlayResY:", ignoreCase = true)) {
-                        line.substringAfter(":").trim().toDoubleOrNull()?.takeIf { it > 0 }?.let { playResY = it }
+                    if (line.startsWith("PlayResX:", ignoreCase = true)) {
+                        line.substringAfter(":").trim().toDoubleOrNull()?.takeIf { it > 0 }?.let {
+                            playResX = it
+                            hasExplicitResX = true
+                        }
+                    } else if (line.startsWith("PlayResY:", ignoreCase = true)) {
+                        line.substringAfter(":").trim().toDoubleOrNull()?.takeIf { it > 0 }?.let {
+                            playResY = it
+                            if (!hasExplicitResX) playResX = it * 16.0 / 9.0
+                        }
                     }
                 }
                 "[v4+ styles]", "[v4 styles]" -> {
@@ -139,6 +161,9 @@ object SubtitleCodec {
                             outline = col("outline")?.toDoubleOrNull() ?: 2.0,
                             shadow = col("shadow")?.toDoubleOrNull() ?: 0.0,
                             alignment = col("alignment")?.toIntOrNull() ?: 2,
+                            marginL = col("marginl")?.toDoubleOrNull() ?: 20.0,
+                            marginR = col("marginr")?.toDoubleOrNull() ?: 20.0,
+                            marginV = col("marginv")?.toDoubleOrNull() ?: 24.0,
                         )
                     }
                 }
@@ -159,6 +184,10 @@ object SubtitleCodec {
                         val base = styles[styleName] ?: styles["Default"] ?: AssStyle()
                         val rawDialogue = col("text") ?: continue
 
+                        val eventMarginL = col("marginl")?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: base.marginL
+                        val eventMarginR = col("marginr")?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: base.marginR
+                        val eventMarginV = col("marginv")?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: base.marginV
+
                         var color = base.primaryColor
                         var outlineColor = base.outlineColor
                         var outlinePx = base.outline
@@ -167,6 +196,9 @@ object SubtitleCodec {
                         var italic = base.italic
                         var underline = base.underline
                         var fontScale = 1.0
+                        var effectiveAlign = base.alignment
+                        var posX: Double? = null
+                        var posY: Double? = null
 
                         Regex("""\{([^}]*)\}""").findAll(rawDialogue).forEach { block ->
                             val tags = block.groupValues[1]
@@ -184,6 +216,19 @@ object SubtitleCodec {
                             }
                             Regex("""\\fs([0-9.]+)""").find(tags)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
                                 fontScale = it / base.fontSize.coerceAtLeast(1.0)
+                            }
+                            Regex("""\\an([1-9])""").find(tags)?.groupValues?.get(1)?.toIntOrNull()?.let {
+                                effectiveAlign = it
+                            }
+                            Regex("""\\pos\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\)""").find(tags)?.let { m ->
+                                posX = m.groupValues[1].toDoubleOrNull()
+                                posY = m.groupValues[2].toDoubleOrNull()
+                            }
+                            if (posX == null || posY == null) {
+                                Regex("""\\move\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)""").find(tags)?.let { m ->
+                                    posX = m.groupValues[1].toDoubleOrNull()
+                                    posY = m.groupValues[2].toDoubleOrNull()
+                                }
                             }
                             if (tags.contains("\\b1")) bold = true
                             if (tags.contains("\\b0")) bold = false
@@ -203,10 +248,30 @@ object SubtitleCodec {
 
                         val normFontSize = ((base.fontSize * fontScale) / playResY).coerceIn(0.02, 0.35)
                         val normStrokeWidth = (outlinePx / playResY).coerceIn(0.0, 0.05)
-                        val align = when (base.alignment) {
+                        val align = when (effectiveAlign) {
                             1, 4, 7 -> "left"
                             3, 6, 9 -> "right"
                             else -> "center"
+                        }
+
+                        val resolvedOffsetX = if (posX != null) {
+                            ((posX!! / playResX) - 0.5).coerceIn(-0.48, 0.48)
+                        } else {
+                            when (effectiveAlign) {
+                                1, 4, 7 -> ((eventMarginL / playResX) - 0.5).coerceIn(-0.45, 0.0)
+                                3, 6, 9 -> (((playResX - eventMarginR) / playResX) - 0.5).coerceIn(0.0, 0.45)
+                                else -> 0.0
+                            }
+                        }
+
+                        val resolvedOffsetY = if (posY != null) {
+                            ((posY!! / playResY) - 0.5).coerceIn(-0.48, 0.48)
+                        } else {
+                            when (effectiveAlign) {
+                                7, 8, 9 -> ((eventMarginV / playResY) - 0.5).coerceIn(-0.45, 0.0)
+                                4, 5, 6 -> 0.0
+                                else -> (((playResY - eventMarginV) / playResY) - 0.5).coerceIn(0.0, 0.45)
+                            }
                         }
 
                         val titleJson = buildTitleStyle(
@@ -224,7 +289,14 @@ object SubtitleCodec {
                             shadow = shadowPx > 0.0,
                             plate = base.backColor,
                         )
-                        cues += SubtitleCue(start, end, cleanText, titleJson)
+                        cues += SubtitleCue(
+                            start = start,
+                            end = end,
+                            text = cleanText,
+                            style = titleJson,
+                            offsetX = resolvedOffsetX,
+                            offsetY = resolvedOffsetY,
+                        )
                     }
                 }
             }
