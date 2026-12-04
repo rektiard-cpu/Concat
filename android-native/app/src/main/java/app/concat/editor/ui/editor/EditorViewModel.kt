@@ -443,6 +443,10 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     @Volatile
     private var transformFinalSeq = 0L
 
+    /** Skala, geser, dan putar sebuah klip pada [view]; null kalau klipnya tidak ada. */
+    private fun transformOf(view: ProjectView?, clipId: String): List<Double>? =
+        view?.clip(clipId)?.let { listOf(it.scale, it.offsetX, it.offsetY, it.rotation) }
+
     private fun buildTransformCommand(clipId: String, scale: Double, offsetX: Double, offsetY: Double, rotation: Double): JSONObject {
         // Subtitle impor bergerak bersama; teks lain (baru, duplikat) selalu sendiri.
         val targets = if (roleOf(clipId) == ROLE_IMPORTED) importedTextIds(_ui.value.view) else listOf(clipId)
@@ -499,12 +503,20 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 edits.withLock {
                     if (seq <= transformFinalSeq) return@withLock
                     try {
+                        // Posisi klip sebelum pratinjau ini; dipakai untuk tahu apakah pratinjau benar-benar tercatat di riwayat.
+                        var baseline = transformOf(_ui.value.view, clipId)
                         if (transformPreviewActive) {
-                            runCatching { api.undo(path) }
+                            // Tanda dimatikan lebih dulu agar undo tidak pernah terpanggil dua kali untuk satu pratinjau.
+                            transformPreviewActive = false
+                            val undone = runCatching { api.undo(path) }.getOrNull()
+                            if (undone != null) baseline = transformOf(undone, clipId)
                         }
                         val cmd = buildTransformCommand(clipId, p.scale, p.offsetX, p.offsetY, p.rotation)
                         val view = apply(cmd)
-                        transformPreviewActive = true
+                        // Perintah yang tidak mengubah apa pun tidak membuat langkah undo. Kalau tanda tetap
+                        // dinyalakan, undo berikutnya malah membatalkan edit sebelumnya (mis. pembuatan teks baru).
+                        val after = transformOf(view, clipId)
+                        transformPreviewActive = baseline != null && after != null && baseline != after
                         withContext(Dispatchers.IO) { preview?.refresh() }
                         _ui.update { it.copy(view = view) }
                     } catch (error: CancellationException) {
@@ -732,8 +744,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         transformFinalSeq = transformSeq.incrementAndGet()
         change("Move") {
             if (transformPreviewActive) {
-                runCatching { api.undo(path) }
                 transformPreviewActive = false
+                runCatching { api.undo(path) }
             }
             apply(buildTransformCommand(clipId, scale, offsetX, offsetY, rotation))
         }
