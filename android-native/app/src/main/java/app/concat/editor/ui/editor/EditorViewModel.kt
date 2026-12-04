@@ -299,8 +299,17 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             edits.withLock {
                 _ui.update { it.copy(busy = true) }
                 try {
+                    if (transformPreviewActive && label != "Move") {
+                        // Pratinjau geser yang menggantung (geseran dibatalkan) tidak boleh ikut membatalkan edit lain.
+                        if (label != "Undo" && label != "Redo") runCatching { api.undo(path) }
+                        transformPreviewActive = false
+                    }
+                    rolesTouched.clear()
+                    val idsBefore = _ui.value.view?.clips?.map { it.id }?.toSet()
                     val view = body()
                     if (view != null) {
+                        // Undo/redo memulihkan klip lama apa adanya, jadi perannya dibiarkan.
+                        if (label != "Undo" && label != "Redo") pruneStaleRoles(idsBefore, view)
                         withContext(Dispatchers.IO) { preview?.refresh() }
                         _ui.update { ui ->
                             ui.copy(
@@ -425,19 +434,18 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
 
     private val liveChains = Channel<Triple<String, String, List<JSONObject>>>(Channel.CONFLATED)
     private val liveText = Channel<Pair<String, JSONObject>>(Channel.CONFLATED)
-    private val liveTransforms = Channel<Pair<String, Placement>>(Channel.CONFLATED)
+    private val liveTransforms = Channel<Triple<String, Placement, Long>>(Channel.CONFLATED)
+
+    /** Nomor urut tiap pratinjau geser; dipakai agar pratinjau basi tidak diterapkan setelah geseran selesai. */
+    private val transformSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Nomor pratinjau terakhir yang sudah "ditutup" oleh setTransform; pratinjau dengan nomor <= ini dibuang. */
+    @Volatile
+    private var transformFinalSeq = 0L
 
     private fun buildTransformCommand(clipId: String, scale: Double, offsetX: Double, offsetY: Double, rotation: Double): JSONObject {
-        val roles = _ui.value.clipRoles
-        val isImported = roles[clipId] == ROLE_IMPORTED
-        val targets = if (isImported) {
-            _ui.value.view?.clips
-                ?.filter { it.kind == ClipKind.Text && roles[it.id] == ROLE_IMPORTED }
-                ?.map { it.id }
-                .orEmpty()
-        } else {
-            listOf(clipId)
-        }
+        // Subtitle impor bergerak bersama; teks lain (baru, duplikat) selalu sendiri.
+        val targets = if (roleOf(clipId) == ROLE_IMPORTED) importedTextIds(_ui.value.view) else listOf(clipId)
         return if (targets.size <= 1) {
             Commands.setClipTransform(clipId, scale, offsetX, offsetY, rotation)
         } else {
@@ -487,8 +495,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             }
         }
         viewModelScope.launch {
-            for ((clipId, p) in liveTransforms) {
+            for ((clipId, p, seq) in liveTransforms) {
                 edits.withLock {
+                    if (seq <= transformFinalSeq) return@withLock
                     try {
                         if (transformPreviewActive) {
                             runCatching { api.undo(path) }
@@ -509,7 +518,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     }
 
     fun previewTransform(clipId: String, placement: Placement) {
-        liveTransforms.trySend(clipId to placement)
+        liveTransforms.trySend(Triple(clipId, placement, transformSeq.incrementAndGet()))
     }
 
     fun previewText(clipId: String, style: JSONObject) {
@@ -573,7 +582,6 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     fun duplicate() {
         val clip = selectedClip() ?: return
         if (clip.kind == ClipKind.Text) {
-            val sourceRole = _ui.value.clipRoles[clip.id]
             change("Duplicate") {
                 val baseStyle = clip.text
                     ?: _ui.value.view?.tracks?.firstOrNull { it.id == clip.trackId }?.captions?.optJSONObject("style")
@@ -587,9 +595,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                     afterAdd
                 }
                 if (newId != null) {
-                    if (sourceRole != null) {
-                        setClipRoles(mapOf(newId to sourceRole))
-                    }
+                    // Duplikat selalu berdiri sendiri (kuning), tidak terkait dengan subtitle impor.
+                    setClipRoles(mapOf(newId to ROLE_DUPLICATE))
                     _ui.update { it.copy(selected = newId) }
                 }
                 finalView
@@ -722,6 +729,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     }
 
     fun setTransform(clipId: String, scale: Double, offsetX: Double, offsetY: Double, rotation: Double) {
+        transformFinalSeq = transformSeq.incrementAndGet()
         change("Move") {
             if (transformPreviewActive) {
                 runCatching { api.undo(path) }
@@ -733,7 +741,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
 
     fun resetTransform() {
         val clip = selectedClip() ?: return
-        val defaultY = if (_ui.value.clipRoles[clip.id] == ROLE_IMPORTED) SubtitleCodec.DEFAULT_SUBTITLE_OFFSET_Y else 0.0
+        val defaultY = if (roleOf(clip.id) == ROLE_IMPORTED) SubtitleCodec.DEFAULT_SUBTITLE_OFFSET_Y else 0.0
         setTransform(clip.id, 1.0, 0.0, defaultY, 0.0)
     }
 
@@ -821,7 +829,11 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 applyTextSafe(Commands.updateClip(existing.id, JSONObject().put("text", cleanStyle)))
             } else {
                 val view = applyTextSafe(Commands.addTextClip(_ui.value.position, cleanStyle))
-                view.createdId?.let { id -> _ui.update { it.copy(selected = id) } }
+                view.createdId?.let { id ->
+                    // Teks baru selalu pink & mandiri: timpa peran lama yang mungkin tertinggal pada id yang sama.
+                    setClipRoles(mapOf(id to ROLE_DEFAULT))
+                    _ui.update { it.copy(selected = id) }
+                }
                 view
             }
         }
@@ -1023,12 +1035,44 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
     }
 
+    /** Id klip yang perannya diisi sengaja selama satu edit; sisanya yang "baru muncul" dianggap punya peran basi. */
+    private val rolesTouched = mutableSetOf<String>()
+
+    private fun roleOf(clipId: String): String? = _ui.value.clipRoles[clipId]
+
+    /** Semua klip teks hasil import subtitle pada tampilan [view]. */
+    private fun importedTextIds(view: ProjectView?): List<String> {
+        val roles = _ui.value.clipRoles
+        return view?.clips
+            ?.filter { it.kind == ClipKind.Text && roles[it.id] == ROLE_IMPORTED }
+            ?.map { it.id }
+            .orEmpty()
+    }
+
     private fun setClipRoles(entries: Map<String, String>) {
         if (entries.isEmpty()) return
-        val merged = _ui.value.clipRoles + entries
-        _ui.update { it.copy(clipRoles = merged) }
+        rolesTouched += entries.keys
+        saveClipRoles(_ui.value.clipRoles + entries)
+    }
+
+    /**
+     * Klip yang baru muncul setelah sebuah edit dan tidak diberi peran secara sengaja tidak boleh
+     * mewarisi peran lama dari klip yang dulu memakai id yang sama (mesin bisa memakai ulang id).
+     * Ini berlaku untuk semua jalur pembuatan klip: teks baru, auto caption, suara, split, dan lain-lain.
+     */
+    private fun pruneStaleRoles(idsBefore: Set<String>?, view: ProjectView) {
+        if (idsBefore == null) return
+        val current = _ui.value.clipRoles
+        val stale = view.clips.map { it.id }
+            .filter { it !in idsBefore && it in current && it !in rolesTouched }
+        if (stale.isEmpty()) return
+        saveClipRoles(current - stale.toSet())
+    }
+
+    private fun saveClipRoles(roles: Map<String, String>) {
+        _ui.update { it.copy(clipRoles = roles) }
         try {
-            val json = JSONObject().apply { merged.forEach { (k, v) -> put(k, v) } }
+            val json = JSONObject().apply { roles.forEach { (k, v) -> put(k, v) } }
             File(path, ROLES_FILE).writeText(json.toString())
         } catch (error: Exception) {
             Log.w(TAG, "failed saving clip roles", error)
@@ -1285,6 +1329,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         private const val KEY_SAVED_COLORS = "saved_colors"
         const val ROLE_IMPORTED = "imported"
         const val ROLE_DUPLICATE = "duplicate"
+        const val ROLE_DEFAULT = "default"
         const val ROLES_FILE = ".concat-clip-roles.json"
         const val MARKERS_FILE = ".concat-markers.json"
         const val THUMBNAIL = ".concat-thumb.png"
